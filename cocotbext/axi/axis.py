@@ -31,6 +31,7 @@ from cocotb.utils import get_sim_time
 from cocotb_bus.bus import Bus
 
 try:
+    from cocotb.types import Logic
     from cocotb.types import LogicArray
 except ImportError:
     pass
@@ -437,12 +438,13 @@ class AxiStreamSource(AxiStreamBase, AxiStreamPause):
     _ready_init = None
 
     def __init__(self, bus, clock, reset=None, reset_active_level=True,
-            byte_size=None, byte_lanes=None, *args, **kwargs):
+            byte_size=None, byte_lanes=None, invalid_tdata_logic='0', *args, **kwargs):
 
         super().__init__(bus, clock, reset, reset_active_level, byte_size, byte_lanes, *args, **kwargs)
 
         self.queue_occupancy_limit_bytes = -1
         self.queue_occupancy_limit_frames = -1
+        self.invalid_tdata_logic = invalid_tdata_logic
 
     async def send(self, frame):
         while self.full():
@@ -552,9 +554,28 @@ class AxiStreamSource(AxiStreamBase, AxiStreamPause):
                     tdest_val = 0
                     tuser_val = 0
 
+                    # initialize empty list for tdata bytes collection
+                    tdata_list = []
+
                     for offset in range(self.byte_lanes):
-                        tdata_val |= (frame.tdata[frame_offset] & self.byte_mask) << (offset * self.byte_size)
-                        tkeep_val |= (frame.tkeep[frame_offset] & 1) << offset
+                        # tkeep present: update only validated tdata bytes
+                        # put user defined value under invalidated tdata bytes
+                        if has_tkeep:
+                            tkeep_bit = (frame.tkeep[frame_offset] & 1)
+
+                            if tkeep_bit:
+                                tkeep_val |= (1 << offset)
+                                byte_val = frame.tdata[frame_offset] & self.byte_mask
+                                chunk = format(byte_val, f'0{self.byte_size}b')
+                            else:
+                                tkeep_val |= (0 << offset)
+                                chunk = self.invalid_tdata_logic * self.byte_size
+                        # tkeep not present: update every tdata byte
+                        else:
+                            byte_val = frame.tdata[frame_offset] & self.byte_mask
+                            chunk = format(byte_val, f'0{self.byte_size}b')
+
+                        tdata_list.append(chunk)
                         tid_val = frame.tid[frame_offset]
                         tdest_val = frame.tdest[frame_offset]
                         tuser_val = frame.tuser[frame_offset]
@@ -562,13 +583,20 @@ class AxiStreamSource(AxiStreamBase, AxiStreamPause):
 
                         if frame_offset >= len(frame.tdata):
                             tlast_val = 1
+                            # fill the remaining byte lanes in the current word
+                            for padding_offset in range(offset + 1, self.byte_lanes):
+                                chunk = self.invalid_tdata_logic * self.byte_size
+                                tdata_list.append(chunk)
                             frame.sim_time_end = get_sim_time()
                             frame.handle_tx_complete()
                             frame = None
                             self.current_frame = None
                             break
 
-                    self.bus.tdata.value = tdata_val
+                    # join the list back into a string and assign to the bus
+                    tdata_val = "".join((tdata_list[::-1]))
+                    self.bus.tdata.value = LogicArray(tdata_val)
+
                     if has_tvalid:
                         self.bus.tvalid.value = 1
                     if has_tlast:
@@ -709,10 +737,30 @@ class AxiStreamMonitor(AxiStreamBase):
                     frame.sim_time_start = get_sim_time()
                     self.active = True
 
+                tdata_val = LogicArray(self.bus.tdata.value)
+                # dependend on tdata width tkeep can be Logic or LogicArray type
+                tkeep = self.bus.tkeep.value
+                tkeep_val = LogicArray([tkeep]) if isinstance(tkeep, Logic) else LogicArray(tkeep)
                 for offset in range(self.byte_lanes):
-                    frame.tdata.append((int(self.bus.tdata.value) >> (offset * self.byte_size)) & self.byte_mask)
+                    # tkeep present: append only validated tdata bytes
+                    # validated tdata should not contain any X bytes
                     if has_tkeep:
-                        frame.tkeep.append((int(self.bus.tkeep.value) >> offset) & 1)
+                        tkeep_bit = tkeep_val[offset]
+                        frame.tkeep.append(int(tkeep_bit))
+
+                        # append validated and resolvable tdata byte
+                        if tkeep_bit:
+                            # calculate indices for the current byte lane
+                            lsb_idx = offset * self.byte_size
+                            msb_idx = (offset + 1) * self.byte_size - 1
+
+                            chunk = tdata_val[msb_idx : lsb_idx]
+                            if chunk.is_resolvable:
+                                frame.tdata.append(chunk.integer)
+                    # tkeep not present: append every tdata byte
+                    # tdata should not contain any X bytes
+                    else:
+                        frame.tdata.append((self.bus.tdata.value.integer >> (offset * self.byte_size)) & self.byte_mask)
                     if has_tid:
                         frame.tid.append(int(self.bus.tid.value))
                     if has_tdest:
@@ -810,10 +858,30 @@ class AxiStreamSink(AxiStreamMonitor, AxiStreamPause):
                     frame.sim_time_start = get_sim_time()
                     self.active = True
 
+                tdata_val = LogicArray(self.bus.tdata.value)
+                # dependend on tdata width tkeep can be Logic or LogicArray type
+                tkeep = self.bus.tkeep.value
+                tkeep_val = LogicArray([tkeep]) if isinstance(tkeep, Logic) else LogicArray(tkeep)
                 for offset in range(self.byte_lanes):
-                    frame.tdata.append((int(self.bus.tdata.value) >> (offset * self.byte_size)) & self.byte_mask)
+                    # tkeep present: append only validated tdata bytes
+                    # validated tdata should not contain any X bytes
                     if has_tkeep:
-                        frame.tkeep.append((int(self.bus.tkeep.value) >> offset) & 1)
+                        tkeep_bit = tkeep_val[offset]
+                        frame.tkeep.append(int(tkeep_bit))
+
+                        # append validated and resolvable tdata byte
+                        if tkeep_bit:
+                            # calculate indices for the current byte lane
+                            lsb_idx = offset * self.byte_size
+                            msb_idx = (offset + 1) * self.byte_size - 1
+
+                            chunk = tdata_val[msb_idx : lsb_idx]
+                            if chunk.is_resolvable:
+                                frame.tdata.append(chunk.integer)
+                    # tkeep not present: append every tdata byte
+                    # tdata should not contain any X bytes
+                    else:
+                        frame.tdata.append((self.bus.tdata.value.integer >> (offset * self.byte_size)) & self.byte_mask)
                     if has_tid:
                         frame.tid.append(int(self.bus.tid.value))
                     if has_tdest:
